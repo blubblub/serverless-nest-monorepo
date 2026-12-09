@@ -1,26 +1,108 @@
 'use strict';
 
-const { spawn, spawnSync, exec, execSync } = require('child_process');
+const { spawn } = require('child_process');
+const fs = require('fs');
 
-async function passthru(exe, args, options = {}) {
+// App names become path segments and argv, never a shell string.
+const NEST_APP_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function assertNestApp(nestApp) {
+  if (typeof nestApp !== 'string') {
+    throw new Error('Invalid nestApp');
+  }
+  const name = nestApp.trim();
+  if (!NEST_APP_NAME.test(name) || name.includes('..')) {
+    throw new Error('Invalid nestApp: use a single name made of letters, numbers, dots, underscores, or hyphens');
+  }
+  return name;
+}
+
+// Split on whitespace, honoring single and double quotes. No shell expansion.
+function splitArgs(value) {
+  if (value == null || value === '') return [];
+  if (typeof value !== 'string') {
+    throw new Error('Command arguments must be a string');
+  }
+  const args = [];
+  let current = '';
+  let quote = null;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      if (current) {
+        args.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (quote) {
+    throw new Error('Command arguments have an unmatched quote');
+  }
+  if (current) args.push(current);
+  return args;
+}
+
+function finish(child, name) {
   return new Promise((resolve, reject) => {
-      const env = Object.create(process?.env || {});
-      const child = spawn(exe, args, {
-        ...options,
-        shell: true,
-      });
+    if (child.stdout) {
       child.stdout.setEncoding('utf8');
-      child.stderr.setEncoding('utf8');
       child.stdout.on('data', data => console.log(data));
+    }
+    if (child.stderr) {
+      child.stderr.setEncoding('utf8');
       child.stderr.on('data', data => console.log(data));
-      child.on('error', error => reject(error));
-      child.on('close', exitCode => {
-          console.log('Exit code:', exitCode);
-          resolve(exitCode);
-      });
+    }
+    child.on('error', error => reject(error));
+    child.on('close', exitCode => {
+      console.log('Exit code:', exitCode);
+      if (exitCode !== 0) {
+        reject(new Error(`${name} exited with code ${exitCode}`));
+        return;
+      }
+      resolve(exitCode);
+    });
   });
 }
- 
+
+function runNest(args) {
+  return finish(spawn('nest', args, {
+    shell: false,
+    stdio: ['inherit', 'pipe', 'pipe'],
+  }), 'nest');
+}
+
+function spawnServerless(args) {
+  return finish(spawn('serverless', args, {
+    shell: false,
+    stdio: ['inherit', 'pipe', 'pipe'],
+  }), 'serverless');
+}
+
+function removeSymlink(filePath) {
+  let stat;
+  try {
+    stat = fs.lstatSync(filePath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (!stat.isSymbolicLink()) {
+    throw new Error(`Refusing to remove ${filePath} because it is not a symlink`);
+  }
+  fs.unlinkSync(filePath);
+}
+
 class ServerlessMonorepo {
   constructor(serverless, options) {
     // Set it up.
@@ -88,7 +170,7 @@ class ServerlessMonorepo {
       }
     };
   }
- 
+
   init(options) {
     this.log(`Serverless NestJS Monorepo Plugin Initialized for: ${options.nestApp}`);
   }
@@ -98,43 +180,63 @@ class ServerlessMonorepo {
   }
 
   async buildNest(options) {
-    this.log(`Building Nest app: ${options.nestApp}...`);
+    const nestApp = assertNestApp(options.nestApp);
+    this.log(`Building Nest app: ${nestApp}...`);
     if (options.dev) {
-      await exec(`nest start ${options.nestApp} --watch`);
-      this.log(`Nest app ${options.nestApp} build finished in watch mode.`);
+      // nest start --watch stays running, so do not block the serverless command on it.
+      const child = spawn('nest', ['start', nestApp, '--watch'], {
+        shell: false,
+        stdio: 'inherit',
+      });
+      child.on('error', error => this.log(error));
+      this.log(`Nest app ${nestApp} build finished in watch mode.`);
     } else {
-      await exec(`nest build ${options.nestApp}`);
-      this.log(`Nest app ${options.nestApp} build finished.`);
+      await runNest(['build', nestApp]);
+      this.log(`Nest app ${nestApp} build finished.`);
     }
   }
 
   async bootstrapServerless(options) {
+    const nestApp = assertNestApp(options.nestApp);
     if (this.serverless.configurationInput.useDotenv) {
-      this.log(`Using dotEnv environment from apps/${options.nestApp}/.env`);
-      await exec(`ln -s apps/${options.nestApp}/.env .env`);
+      const envPath = `apps/${nestApp}/.env`;
+      this.log(`Using dotEnv environment from ${envPath}`);
+      fs.symlinkSync(envPath, '.env');
     }
-    
-    this.log(`Using serverless configuration from apps/${options.nestApp}/serverless.yml`);
-    await exec(`ln -s apps/${options.nestApp}/serverless.yml serverless-${options.nestApp}.tmp.yml`);
+
+    const configPath = `apps/${nestApp}/serverless.yml`;
+    this.log(`Using serverless configuration from ${configPath}`);
+    fs.symlinkSync(configPath, `serverless-${nestApp}.tmp.yml`);
   }
 
   async runServerless(options) {
-    const command = `serverless ${options.command} --config serverless-${options.nestApp}.tmp.yml ${options.extra? options.extra : ''}`;
+    const nestApp = assertNestApp(options.nestApp);
+    const commandArgs = splitArgs(options.command);
+    if (commandArgs.length === 0) {
+      throw new Error('Invalid command');
+    }
+    const args = [
+      ...commandArgs,
+      '--config',
+      `serverless-${nestApp}.tmp.yml`,
+      ...splitArgs(options.extra),
+    ];
 
-    this.log(`Running: ${command}`);
-    await passthru(command);
+    this.log(`Running: serverless ${args.join(' ')}`);
+    await spawnServerless(args);
   }
 
   async clean(options) {
-    // TODO: Add check if .env is a sym link, which was created in bootstrap
+    const nestApp = assertNestApp(options.nestApp);
     if (this.serverless.configurationInput.useDotenv) {
-      this.log(`Using dotEnv environment from apps/${options.nestApp}/.env, cleaning up .env`);
-      await exec(`rm .env`);
+      this.log(`Using dotEnv environment from apps/${nestApp}/.env, cleaning up .env`);
+      removeSymlink('.env');
     }
 
-    this.log(`Cleaning up: serverless-${options.nestApp}.tmp.yml`);
-    await exec(`rm serverless-${options.nestApp}.tmp.yml`);
+    const link = `serverless-${nestApp}.tmp.yml`;
+    this.log(`Cleaning up: ${link}`);
+    removeSymlink(link);
   }
 }
- 
+
 module.exports = ServerlessMonorepo;
