@@ -14,6 +14,10 @@ on:
     - cron: "0 6 * * 1"   # Mondays 06:00 UTC, so an untouched repo still gets scanned
   workflow_dispatch:
 
+# Ceiling for the reusable workflow. It only checks the repo out.
+permissions:
+  contents: read
+
 jobs:
   scan:
     uses: blubblub/security-scan/.github/workflows/scan.yml@ci-v1
